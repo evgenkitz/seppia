@@ -10,7 +10,7 @@
 namespace seppia::nn {
 namespace {
 
-void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
+void run_linear(const Linear& lin, Ctx& c, const detail::NormSpec& norm, Tensor<const __nv_bfloat16> x,
                 detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf) {
     const int rows = x.rows;
     const int in_cols = lin.in_features();

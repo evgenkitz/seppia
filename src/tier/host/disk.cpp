@@ -140,7 +140,7 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
 
 class DiskStore final : public Store {
   public:
-    DiskStore(std::filesystem::path dir, std::size_t budget_bytes, Fingerprint fingerprint)
+    DiskStore(std::filesystem::path dir, std::size_t budget_bytes, const Fingerprint& fingerprint)
         : dir_(std::move(dir)), budget_bytes_(budget_bytes), fingerprint_(fingerprint) {
         if (dir_.empty()) {
             throw std::invalid_argument("tier::disk::open: directory path must not be empty");

@@ -708,7 +708,7 @@ std::size_t AsyncPrefaulter::prefaulted_bytes() const noexcept {
     return state_ != nullptr ? state_->prefaulted_bytes.load(std::memory_order_relaxed) : 0;
 }
 
-void AsyncPrefaulter::start(std::vector<PrefaultRange> ranges) {
+void AsyncPrefaulter::start(const std::vector<PrefaultRange>& ranges) {
     stop();
     std::vector<PrefaultRange> valid;
     valid.reserve(ranges.size());

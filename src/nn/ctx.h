@@ -42,15 +42,15 @@ struct Ctx {
     Tap tap{};
 
     Ctx() = default;
-    Ctx(Bump b, std::size_t peak, cudaStream_t s, Tap t) noexcept
+    Ctx(Bump b, std::size_t peak, cudaStream_t s, const Tap& t) noexcept
         : scratch(b), peak_bytes(peak), stream(s), tap(t) {}
     Ctx(const Ctx&) = delete;
     Ctx& operator=(const Ctx&) = delete;
     Ctx(Ctx&&) noexcept = default;
     Ctx& operator=(Ctx&&) noexcept = default;
 
-    static Ctx measure(Tap tap = {}) noexcept { return {Bump::measure(), 0, nullptr, tap}; }
-    static Ctx over(void* mem, std::size_t bytes, cudaStream_t s, Tap t = {}) {
+    static Ctx measure(const Tap& tap = {}) noexcept { return {Bump::measure(), 0, nullptr, tap}; }
+    static Ctx over(void* mem, std::size_t bytes, cudaStream_t s, const Tap& t = {}) {
         return {Bump::over(mem, bytes), 0, s, t};
     }
 

@@ -86,7 +86,7 @@ class AsyncPrefaulter {
     AsyncPrefaulter(AsyncPrefaulter&& other) noexcept;
     AsyncPrefaulter& operator=(AsyncPrefaulter&& other) noexcept;
 
-    void start(std::vector<PrefaultRange> ranges);
+    void start(const std::vector<PrefaultRange>& ranges);
     void stop() noexcept;
     bool active() const noexcept;
     bool finished() const noexcept;

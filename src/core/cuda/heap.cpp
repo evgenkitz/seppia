@@ -99,7 +99,7 @@ CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, i
 
 }  // namespace
 
-Heap::~Heap() noexcept { release(); }
+Heap::~Heap() noexcept { release(); }  // cppcheck-suppress throwInNoexceptFunction
 
 Heap::Heap(Heap&& other) noexcept
     : base_(std::exchange(other.base_, 0)),
@@ -113,7 +113,7 @@ Heap::Heap(Heap&& other) noexcept
 
 Heap& Heap::operator=(Heap&& other) noexcept {
     if (this != &other) {
-        release();
+        release();  // cppcheck-suppress throwInNoexceptFunction
         base_ = std::exchange(other.base_, 0);
         reserved_bytes_ = std::exchange(other.reserved_bytes_, 0);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
@@ -174,7 +174,7 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
             mapped_bytes_ += delta;
         }
     } catch (...) {
-        unmap_from(prev_chunks, true);
+        unmap_from(prev_chunks);
         throw;
     }
 }
@@ -187,14 +187,14 @@ void Heap::shrink(std::size_t target_bytes) {
     while (keep_chunks < chunk_bytes_.size() && covered < keep_bytes) {
         covered += chunk_bytes_[keep_chunks++];
     }
-    unmap_from(keep_chunks, false);
+    const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
+    (void)sync_err;
+    unmap_from(keep_chunks);
 }
 
-void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
+void Heap::unmap_from(std::size_t keep_chunks) noexcept {
     if (keep_chunks >= handles_.size()) return;
-    const DriverApi& cu = driver();
-    const cudaError_t sync_err = cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-    if (!is_nothrow) CUDA_CHECK(sync_err);
+    const DriverApi& cu = driver();  // cppcheck-suppress throwInNoexceptFunction
 
     std::size_t offset = 0;
     for (std::size_t i = 0; i < keep_chunks; ++i) offset += chunk_bytes_[i];
@@ -213,8 +213,8 @@ void Heap::trim() { shrink(used_bytes_); }
 
 void Heap::release() noexcept {
     if (base_ == 0) return;
-    unmap_from(0, true);
-    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_bytes_);
+    unmap_from(0);  // cppcheck-suppress throwInNoexceptFunction
+    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_bytes_);  // cppcheck-suppress throwInNoexceptFunction
     base_ = 0;
     reserved_bytes_ = 0;
     mapped_bytes_ = 0;

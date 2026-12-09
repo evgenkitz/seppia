@@ -15,7 +15,7 @@ void run_activation_inplace(Activation act, Tensor<__nv_bfloat16> buf, cudaStrea
     else if (act == Activation::silu) kernels::norm::silu(buf.data, buf.numel(), stream);
 }
 
-void run_mlp(const Mlp& mlp, Ctx& c, detail::NormSpec norm, Tensor<const __nv_bfloat16> x,
+void run_mlp(const Mlp& mlp, Ctx& c, const detail::NormSpec& norm, Tensor<const __nv_bfloat16> x,
              detail::OutKind out_kind, Tensor<__nv_bfloat16> dst_buf) {
     const int rows = x.rows;
     const int in_cols = mlp.in_features();

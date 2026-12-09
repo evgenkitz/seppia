@@ -214,7 +214,7 @@ const TensorInfo* File::find(std::string_view name) const noexcept {
 
 const TensorInfo& File::require(std::string_view name) const {
     const TensorInfo* t = find(name);
-    if (!t) fail(mapped_.path(), "missing tensor " + std::string(name));
+    if (t == nullptr) fail(mapped_.path(), "missing tensor " + std::string(name));
     return *t;
 }
 

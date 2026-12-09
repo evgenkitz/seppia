@@ -147,7 +147,7 @@ void test_invalidation_cases() {
     SEPPIA_TEST_CHECK(!qcache::load(file_path, k ^ 1u).has_value());
 
     const auto original = os::read_file(file_path);
-    auto write_corrupt = [&](const std::filesystem::path& dst, std::vector<std::byte> bytes) {
+    auto write_corrupt = [&](const std::filesystem::path& dst, const std::vector<std::byte>& bytes) {
         std::ofstream out(dst, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     };
