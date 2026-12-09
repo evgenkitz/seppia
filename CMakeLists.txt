@@ -421,7 +421,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_model_qwen4
   )
 
-  if(SEPPIA_BUILD_CLI)
+if(SEPPIA_BUILD_CLI)
     file(GLOB _seppia_cli_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/cli/*.cpp")
     if(_seppia_cli_sources)
       add_executable(seppia ${_seppia_cli_sources})
@@ -436,7 +436,7 @@ if(SEPPIA_ENABLE_CUDA)
         seppia_engine_cuda
       )
       if(WIN32)
-        target_link_libraries(seppia PRIVATE ws2_32)
+        target_link_libraries(seppia PRIVATE ws2_32 winmm)
       elseif(UNIX AND NOT APPLE)
         set_target_properties(seppia PROPERTIES
           BUILD_RPATH "$ORIGIN"
@@ -486,6 +486,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_safetensors tests/cpu/core_safetensors.cpp seppia_core_host)
   seppia_add_test(cpu core_gguf tests/cpu/core_gguf.cpp seppia_core_host)
   seppia_add_test(cpu core_layout_pack tests/cpu/core_layout_pack.cpp seppia_core_host)
+  seppia_add_test(cpu core_logit_bias tests/cpu/core_logit_bias.cpp seppia_core_host)
   seppia_add_test(cpu core_os_memory tests/cpu/core_os_memory.cpp seppia_core_host)
   seppia_add_test(cpu os_cgroup_mem_info tests/cpu/os_cgroup_mem_info.cpp seppia_core_host)
   seppia_add_test(cpu weights_policy tests/cpu/weights_policy.cpp seppia_weights)

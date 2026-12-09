@@ -45,6 +45,7 @@
 
 namespace seppia::models::qwen4 {
 
+inline constexpr int k_prefill_chunk_max = 8192;
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 
@@ -473,6 +474,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void emit_decode_full(nn::Ctx& c, int m, bool record_snapshots,
                           bool sparse_qsa = true) const;
+    void apply_logit_bias(int rows) const;
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
     std::size_t wide_ckpt_bytes() const noexcept;
     void copy_wide_checkpoint(bool save);
@@ -501,6 +503,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool wants_raw_hc_ = false;
     model::GraphCache<GraphKey, std::monostate, 32> graphs_;
     std::vector<int> verify_widths_;
+    cuda::DeviceBuffer logit_bias_dev_;
     bool graphs_enabled_ = true;
 };
 

@@ -808,7 +808,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         use_split = policy.split_down_nvfp4;
     } else if (fmt == ExpertFormat::mxfp8) {
         use_split = policy.split_down_mxfp8;
-    } else if (kH == 2048 && kI == 512 && kExperts == 256 && is_kquant_fast_format(fmt)) {
+    } else if (kH == 2048 && kI == 512 && kExperts == 256 &&
+               (is_kquant_fast_format(fmt) || is_iq_int8_format(fmt))) {
         use_split = false;
     } else {
         use_split = policy.split_down_nvfp4 && ws.scratch != nullptr &&
@@ -851,7 +852,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                     active_tree_mask, ws, policy, evict_first, enable_pdl, stream);
             });
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
-                             is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
+                             (is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value) ||
+                              is_iq_int8_format(std::decay_t<decltype(fmt_tag)>::value))) {
             dispatch_evict(evict_first, [&](auto evict_c) {
                 launch_down_q4_fast<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
                                     std::decay_t<decltype(evict_c)>::value>(

@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/iq_grids.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/pdl.cuh"
@@ -91,6 +92,177 @@ __device__ __forceinline__ uint32_t q6_sub32_u32(uint32_t u) {
 __device__ __forceinline__ uint32_t q6k_hi2_bits(uint32_t qh, int q_idx) {
     return ((q_idx <= 2) ? (qh << (4 - 2 * q_idx)) : (qh >> 2)) & 0x30303030u;
 }
+
+__host__ __device__ constexpr bool is_iq_int8_format(ExpertFormat fmt) noexcept {
+    return fmt == ExpertFormat::iq2_xxs || fmt == ExpertFormat::iq2_xs ||
+           fmt == ExpertFormat::iq2_s || fmt == ExpertFormat::iq3_xxs ||
+           fmt == ExpertFormat::iq3_s;
+}
+
+__device__ __forceinline__ uint32_t iq_ld_u32_b2(const uint8_t* p) {
+    const auto* h = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
+}
+
+__device__ __forceinline__ uint32_t iq_unpack_ksigns(uint32_t v7) {
+    const uint32_t v = v7 & 0x7Fu;
+    return (v ^ ((__popc(v) & 1u) << 7)) * 0x01010101u;
+}
+
+__device__ __forceinline__ int32_t iq_apply_sign4(uint32_t g, uint32_t sign_bits) {
+    const int32_t s = static_cast<int32_t>(__vcmpne4(sign_bits, 0u));
+    return static_cast<int32_t>(__vsub4(static_cast<int32_t>(g) ^ s, s));
+}
+
+// 32 weights of sub-block ib of one 256-weight IQ super-block as signed int8 (w[0..3] are
+// weights 0..15, w[4..7] weights 16..31); weight = d0 * int8 for the first 16 and d1 * int8
+// for the second 16. Blocks are only 2-byte aligned, so every load is 16-bit.
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ void iq_decode_sub32_i8(const uint8_t* blk, int ib, int32_t w[8],
+                                                   float& d0, float& d1) {
+    const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+    if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        const uint32_t q2 = iq_ld_u32_b2(blk + 2 + 8 * ib);
+        const uint32_t aux = iq_ld_u32_b2(blk + 2 + 8 * ib + 4);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 gp =
+                reinterpret_cast<const uint2*>(kernels::iq::iq2xxs_grid)[(q2 >> (8 * l)) & 0xFFu];
+            const uint32_t sg = iq_unpack_ksigns(aux >> (7 * l));
+            w[2 * l] = iq_apply_sign4(gp.x, sg & 0x08040201u);
+            w[2 * l + 1] = iq_apply_sign4(gp.y, sg & 0x80402010u);
+        }
+        d0 = d1 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+        const uint32_t qa = iq_ld_u32_b2(blk + 2 + 8 * ib);
+        const uint32_t qb = iq_ld_u32_b2(blk + 2 + 8 * ib + 4);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q = ((l < 2 ? qa : qb) >> (16 * (l & 1))) & 0xFFFFu;
+            const uint2 gp = reinterpret_cast<const uint2*>(kernels::iq::iq2xs_grid)[q & 0x1FFu];
+            const uint32_t sg = iq_unpack_ksigns(q >> 9);
+            w[2 * l] = iq_apply_sign4(gp.x, sg & 0x08040201u);
+            w[2 * l + 1] = iq_apply_sign4(gp.y, sg & 0x80402010u);
+        }
+        const uint32_t sc = blk[66 + ib];
+        d0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+        d1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+        const uint32_t qs = iq_ld_u32_b2(blk + 2 + 4 * ib);
+        const uint32_t signs = iq_ld_u32_b2(blk + 2 + 32 + 4 * ib);
+        const uint32_t qh = blk[66 + ib];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t gi = ((qs >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+            const uint2 gp = reinterpret_cast<const uint2*>(kernels::iq::iq2s_grid)[gi];
+            const uint32_t s8 = (signs >> (8 * l)) & 0xFFu;
+            w[2 * l] = iq_apply_sign4(gp.x, ((s8 & 0x03u) << 7) | ((s8 & 0x0Cu) << 21));
+            w[2 * l + 1] = iq_apply_sign4(gp.y, ((s8 & 0x30u) << 3) | ((s8 & 0xC0u) << 17));
+        }
+        const uint32_t sc = blk[74 + ib];
+        d0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+        d1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const uint32_t qa = iq_ld_u32_b2(blk + 2 + 8 * ib);
+        const uint32_t qb = iq_ld_u32_b2(blk + 2 + 8 * ib + 4);
+        const uint32_t aux = iq_ld_u32_b2(blk + 2 + 64 + 4 * ib);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = l < 2 ? qa : qb;
+            const int sh = 16 * (l & 1);
+            const uint32_t g0 = kernels::iq::iq3xxs_grid[(qw >> sh) & 0xFFu];
+            const uint32_t g1 = kernels::iq::iq3xxs_grid[(qw >> (sh + 8)) & 0xFFu];
+            const uint32_t sg = iq_unpack_ksigns(aux >> (7 * l));
+            w[2 * l] = iq_apply_sign4(g0, sg & 0x08040201u);
+            w[2 * l + 1] = iq_apply_sign4(g1, sg & 0x80402010u);
+        }
+        d0 = d1 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+    } else {
+        static_assert(k_fmt == ExpertFormat::iq3_s);
+        const uint32_t qa = iq_ld_u32_b2(blk + 2 + 8 * ib);
+        const uint32_t qb = iq_ld_u32_b2(blk + 2 + 8 * ib + 4);
+        const uint32_t qh = blk[66 + ib];
+        const uint32_t signs = iq_ld_u32_b2(blk + 74 + 4 * ib);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t qw = l < 2 ? qa : qb;
+            const int sh = 16 * (l & 1);
+            const uint32_t g0 =
+                kernels::iq::iq3s_grid[((qw >> sh) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x100u)];
+            const uint32_t g1 =
+                kernels::iq::iq3s_grid[((qw >> (sh + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 0x100u)];
+            const uint32_t s8 = (signs >> (8 * l)) & 0xFFu;
+            w[2 * l] = iq_apply_sign4(g0, ((s8 & 0x03u) << 7) | ((s8 & 0x0Cu) << 21));
+            w[2 * l + 1] = iq_apply_sign4(g1, ((s8 & 0x30u) << 3) | ((s8 & 0xC0u) << 17));
+        }
+        const uint32_t sc = blk[106 + (ib >> 1)];
+        d0 = d1 = d * static_cast<float>(1 + 2 * ((sc >> ((ib & 1) << 2)) & 0x0Fu));
+    }
+}
+
+template <ExpertFormat k_fmt>
+inline constexpr bool k_iq_two_scales =
+    k_fmt == ExpertFormat::iq2_xs || k_fmt == ExpertFormat::iq2_s;
+
+// Word j (weights 4j..4j+3) of sub-block ib, same layout as iq_decode_sub32_i8's w[j].
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ int32_t iq_decode_word_i8(const uint8_t* blk, int ib, int j) {
+    const int l = j >> 1;
+    const bool hi = (j & 1) != 0;
+    if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        const uint32_t aux = iq_ld_u32_b2(blk + 2 + 8 * ib + 4);
+        const uint2 gp = reinterpret_cast<const uint2*>(kernels::iq::iq2xxs_grid)[blk[2 + 8 * ib + l]];
+        const uint32_t sg = iq_unpack_ksigns(aux >> (7 * l));
+        return iq_apply_sign4(hi ? gp.y : gp.x, sg & (hi ? 0x80402010u : 0x08040201u));
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+        const uint32_t q = *reinterpret_cast<const uint16_t*>(blk + 2 + 8 * ib + 2 * l);
+        const uint2 gp = reinterpret_cast<const uint2*>(kernels::iq::iq2xs_grid)[q & 0x1FFu];
+        const uint32_t sg = iq_unpack_ksigns(q >> 9);
+        return iq_apply_sign4(hi ? gp.y : gp.x, sg & (hi ? 0x80402010u : 0x08040201u));
+    } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+        const uint32_t qh = blk[66 + ib];
+        const uint32_t gi = blk[2 + 4 * ib + l] | ((qh << (8 - 2 * l)) & 0x300u);
+        const uint2 gp = reinterpret_cast<const uint2*>(kernels::iq::iq2s_grid)[gi];
+        const uint32_t s8 = blk[34 + 4 * ib + l];
+        return hi ? iq_apply_sign4(gp.y, ((s8 & 0x30u) << 3) | ((s8 & 0xC0u) << 17))
+                  : iq_apply_sign4(gp.x, ((s8 & 0x03u) << 7) | ((s8 & 0x0Cu) << 21));
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const uint32_t aux = iq_ld_u32_b2(blk + 2 + 64 + 4 * ib);
+        const uint32_t g = kernels::iq::iq3xxs_grid[blk[2 + 8 * ib + 2 * l + (hi ? 1 : 0)]];
+        const uint32_t sg = iq_unpack_ksigns(aux >> (7 * l));
+        return iq_apply_sign4(g, sg & (hi ? 0x80402010u : 0x08040201u));
+    } else {
+        static_assert(k_fmt == ExpertFormat::iq3_s);
+        const uint32_t qh = blk[66 + ib];
+        const uint32_t hb = hi ? ((qh << (7 - 2 * l)) & 0x100u) : ((qh << (8 - 2 * l)) & 0x100u);
+        const uint32_t g = kernels::iq::iq3s_grid[blk[2 + 8 * ib + 2 * l + (hi ? 1 : 0)] | hb];
+        const uint32_t s8 = blk[74 + 4 * ib + l];
+        return hi ? iq_apply_sign4(g, ((s8 & 0x30u) << 3) | ((s8 & 0xC0u) << 17))
+                  : iq_apply_sign4(g, ((s8 & 0x03u) << 7) | ((s8 & 0x0Cu) << 21));
+    }
+}
+
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ void iq_sub_scales(const uint8_t* blk, int ib, float& d0, float& d1) {
+    const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+    if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+        const uint32_t aux = iq_ld_u32_b2(blk + 2 + 8 * ib + 4);
+        d0 = d1 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+    } else if constexpr (k_fmt == ExpertFormat::iq2_xs ||
+                         k_fmt == ExpertFormat::iq2_s) {
+        const uint32_t sc = blk[(k_fmt == ExpertFormat::iq2_xs ? 66 : 74) + ib];
+        d0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+        d1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+        const uint32_t aux = iq_ld_u32_b2(blk + 2 + 64 + 4 * ib);
+        d0 = d1 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+    } else {
+        static_assert(k_fmt == ExpertFormat::iq3_s);
+        const uint32_t sc = blk[106 + (ib >> 1)];
+        d0 = d1 = d * static_cast<float>(1 + 2 * ((sc >> ((ib & 1) << 2)) & 0x0Fu));
+    }
+}
+
 
 constexpr bool is_kquant_fast_format(ExpertFormat fmt) noexcept {
     return fmt == ExpertFormat::iq4_xs || fmt == ExpertFormat::q4_k ||
@@ -501,6 +673,14 @@ __host__ __device__ constexpr int expert_block_qk(ExpertFormat fmt) noexcept {
         case ExpertFormat::iq4_xs: return 256;
         case ExpertFormat::mxfp4:  return 32;
         case ExpertFormat::exl3:   return 128;
+
+        case ExpertFormat::iq1_s:
+        case ExpertFormat::iq1_m:
+        case ExpertFormat::iq2_xxs:
+        case ExpertFormat::iq2_xs:
+        case ExpertFormat::iq2_s:
+        case ExpertFormat::iq3_xxs:
+        case ExpertFormat::iq3_s:  return 256;
     }
     return 1;
 }
@@ -524,6 +704,14 @@ __host__ __device__ constexpr std::size_t expert_row_bytes(ExpertFormat fmt,
         case ExpertFormat::iq4_xs: return (c / 256) * sizeof(BlockIQ4_XS);
         case ExpertFormat::mxfp4:  return (c / 32) * sizeof(BlockMXFP4);
         case ExpertFormat::exl3:   return 0;
+
+        case ExpertFormat::iq1_s:   return (c / 256) * 50;
+        case ExpertFormat::iq1_m:   return (c / 256) * 56;
+        case ExpertFormat::iq2_xxs: return (c / 256) * 66;
+        case ExpertFormat::iq2_xs:  return (c / 256) * 74;
+        case ExpertFormat::iq2_s:   return (c / 256) * 82;
+        case ExpertFormat::iq3_xxs: return (c / 256) * 98;
+        case ExpertFormat::iq3_s:   return (c / 256) * 110;
     }
     return 0;
 }
@@ -646,6 +834,159 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
             for (int j = 0; j < 16; ++j) {
                 vals[j] = dl * static_cast<float>(iq4nl_value(q[j] & 0x0Fu));
                 vals[j + 16] = dl * static_cast<float>(iq4nl_value(q[j] >> 4));
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq2_xxs) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 66;
+            const int ib = chunk32 & 7;
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t* q = blk + 2 + ib * 8;
+            const uint32_t grid_idx = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+                                      (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+            const uint32_t aux = static_cast<uint32_t>(q[4]) | (static_cast<uint32_t>(q[5]) << 8) |
+                                 (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
+            const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = iq::iq2xxs_grid[(grid_idx >> (8 * l)) & 0xFFu];
+                const uint8_t signs = iq::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = db * static_cast<float>((g >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = (signs & (1u << j)) ? -v : v;
+                }
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq2_xs) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 74;
+            const int ib = chunk32 & 7;
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t sc = blk[2 + 64 + ib];
+            const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+            const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t qv = load_u16_unaligned(blk + 2 + (4 * ib + l) * 2);
+                const uint64_t g = iq::iq2xs_grid[qv & 511u];
+                const uint8_t signs = iq::ksigns_iq2xs[qv >> 9];
+                const float dl = l < 2 ? db0 : db1;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = dl * static_cast<float>((g >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = (signs & (1u << j)) ? -v : v;
+                }
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq2_s) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 82;
+            const int ib = chunk32 & 7;
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t* qs = blk + 2 + 4 * ib;
+            const uint8_t* signs = blk + 2 + 32 + 4 * ib;
+            const uint32_t qh = blk[2 + 64 + ib];
+            const uint8_t sc = blk[2 + 64 + 8 + ib];
+            const float db0 = d * (0.5f + static_cast<float>(sc & 0x0Fu)) * 0.25f;
+            const float db1 = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = iq::iq2s_grid[qs[l] | ((qh << (8 - 2 * l)) & 0x300u)];
+                const float dl = l < 2 ? db0 : db1;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = dl * static_cast<float>((g >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = (signs[l] & (1u << j)) ? -v : v;
+                }
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq3_xxs) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 98;
+            const int ib = chunk32 & 7;
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t* qs = blk + 2 + 8 * ib;
+            const uint8_t* ss = blk + 2 + 64 + 4 * ib;
+            const uint32_t aux = static_cast<uint32_t>(ss[0]) | (static_cast<uint32_t>(ss[1]) << 8) |
+                                 (static_cast<uint32_t>(ss[2]) << 16) | (static_cast<uint32_t>(ss[3]) << 24);
+            const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t signs = iq::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                const uint32_t g1 = iq::iq3xxs_grid[qs[2 * l + 0]];
+                const uint32_t g2 = iq::iq3xxs_grid[qs[2 * l + 1]];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float v1 = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                    const float v2 = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = (signs & (1u << j)) ? -v1 : v1;
+                    vals[8 * l + j + 4] = (signs & (1u << (j + 4))) ? -v2 : v2;
+                }
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq3_s) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 110;
+            const int ib = chunk32 & 7;
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t* qs = blk + 2 + 8 * ib;
+            const uint32_t qh = blk[2 + 64 + ib];
+            const uint8_t* signs = blk + 2 + 64 + 8 + 4 * ib;
+            const uint8_t sc = blk[2 + 64 + 8 + 32 + (ib >> 1)];
+            const float db = d * static_cast<float>(1 + 2 * ((ib & 1) ? (sc >> 4) : (sc & 0x0Fu)));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g1 = iq::iq3s_grid[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256u)];
+                const uint32_t g2 = iq::iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u)];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float v1 = db * static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                    const float v2 = db * static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = (signs[l] & (1u << j)) ? -v1 : v1;
+                    vals[8 * l + j + 4] = (signs[l] & (1u << (j + 4))) ? -v2 : v2;
+                }
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq1_s) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 50;
+            const int ib = chunk32 & 7;
+            const float d = quant_f16_to_f32(load_u16_unaligned(blk));
+            const uint8_t* qs = blk + 2 + 4 * ib;
+            const uint32_t qh = load_u16_unaligned(blk + 2 + 32 + 2 * ib);
+            const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1);
+            const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = iq::iq1s_grid[qs[l] | (((qh >> (3 * l)) & 7u) << 8)];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const auto gv = static_cast<int8_t>((g >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = dl * (static_cast<float>(gv) + delta);
+                }
+            }
+        } else if constexpr (k_fmt == ExpertFormat::iq1_m) {
+            const uint8_t* blk = row_data + static_cast<std::size_t>(chunk32 >> 3) * 56;
+            const int ib = chunk32 & 7;
+            const uint8_t* qs = blk + 4 * ib;
+            const uint8_t* qh = blk + 32 + 2 * ib;
+            const uint8_t* scb = blk + 48;
+            uint32_t sc[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sc[k] = load_u16_unaligned(scb + 2 * k);
+            const auto d_bits = static_cast<uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                                      ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+            const float d = quant_f16_to_f32(d_bits);
+            const uint32_t s = sc[ib >> 1] >> (6 * (ib & 1));
+            const float dl1 = d * static_cast<float>(2 * (s & 7u) + 1);
+            const float dl2 = d * static_cast<float>(2 * ((s >> 3) & 7u) + 1);
+            const uint32_t idx[4] = {
+                qs[0] | ((static_cast<uint32_t>(qh[0]) << 8) & 0x700u),
+                qs[1] | ((static_cast<uint32_t>(qh[0]) << 4) & 0x700u),
+                qs[2] | ((static_cast<uint32_t>(qh[1]) << 8) & 0x700u),
+                qs[3] | ((static_cast<uint32_t>(qh[1]) << 4) & 0x700u)};
+            const float delta[4] = {(qh[0] & 0x08u) ? -0.125f : 0.125f,
+                                    (qh[0] & 0x80u) ? -0.125f : 0.125f,
+                                    (qh[1] & 0x08u) ? -0.125f : 0.125f,
+                                    (qh[1] & 0x80u) ? -0.125f : 0.125f};
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = iq::iq1s_grid[idx[l]];
+                const float dl = l < 2 ? dl1 : dl2;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const auto gv = static_cast<int8_t>((g >> (8 * j)) & 0xFFu);
+                    vals[8 * l + j] = dl * (static_cast<float>(gv) + delta[l]);
+                }
             }
         }
 #pragma unroll
@@ -2239,6 +2580,15 @@ inline void dispatch_expert_format(ExpertFormat fmt, Fn&& fn) {
         case ExpertFormat::iq4_nl: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_nl>{}); return;
         case ExpertFormat::iq4_xs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq4_xs>{}); return;
         case ExpertFormat::mxfp4:  fn(std::integral_constant<ExpertFormat, ExpertFormat::mxfp4>{}); return;
+
+        case ExpertFormat::iq1_s:   fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_s>{}); return;
+        case ExpertFormat::iq1_m:   fn(std::integral_constant<ExpertFormat, ExpertFormat::iq1_m>{}); return;
+        case ExpertFormat::iq2_xxs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xxs>{}); return;
+        case ExpertFormat::iq2_xs:  fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_xs>{}); return;
+        case ExpertFormat::iq2_s:   fn(std::integral_constant<ExpertFormat, ExpertFormat::iq2_s>{}); return;
+        case ExpertFormat::iq3_xxs: fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_xxs>{}); return;
+        case ExpertFormat::iq3_s:   fn(std::integral_constant<ExpertFormat, ExpertFormat::iq3_s>{}); return;
+        case ExpertFormat::exl3:   break;
     }
     SEPPIA_UNREACHABLE();
 }
@@ -2337,11 +2687,36 @@ struct Sb256Lane<ExpertFormat::q6_k> {
     float d1_hi;
 };
 
+struct Sb256LaneIq {
+    int32_t w0[8];
+    int32_t w1[8];
+    float d0_lo;
+    float d0_hi;
+    float d1_lo;
+    float d1_hi;
+};
+template <>
+struct Sb256Lane<ExpertFormat::iq2_xxs> : Sb256LaneIq {};
+template <>
+struct Sb256Lane<ExpertFormat::iq2_xs> : Sb256LaneIq {};
+template <>
+struct Sb256Lane<ExpertFormat::iq2_s> : Sb256LaneIq {};
+template <>
+struct Sb256Lane<ExpertFormat::iq3_xxs> : Sb256LaneIq {};
+template <>
+struct Sb256Lane<ExpertFormat::iq3_s> : Sb256LaneIq {};
+
 template <ExpertFormat k_fmt, l2::Evict E>
 __device__ __forceinline__ Sb256Lane<k_fmt> load_sb256_lane(const uint8_t* row_ptr, int sb, int g,
                                                             int sb_base_lane, uint64_t pol) {
     Sb256Lane<k_fmt> out{};
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)sb_base_lane;
+        (void)pol;
+        const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * expert_row_bytes(k_fmt, 256);
+        iq_decode_sub32_i8<k_fmt>(blk, 2 * g, out.w0, out.d0_lo, out.d0_hi);
+        iq_decode_sub32_i8<k_fmt>(blk, 2 * g + 1, out.w1, out.d1_lo, out.d1_hi);
+    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockIQ4_XS);
         uint32_t hdr0 = 0u;
         uint32_t hdr1 = 0u;
@@ -2461,7 +2836,21 @@ __device__ __forceinline__ float dot_sb256_q8(const Sb256Lane<k_fmt>& w, int b0,
                                               const int16_t (&x_sum)[kNeedSum ? kBlocks : 1]) {
     int s0 = 0;
     int s1 = 0;
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)x_sum;
+        int s0h = 0;
+        int s1h = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            s0 = __dp4a(w.w0[j], x_qs[b0][j], s0);
+            s0h = __dp4a(w.w0[j + 4], x_qs[b0][j + 4], s0h);
+            s1 = __dp4a(w.w1[j], x_qs[b1][j], s1);
+            s1h = __dp4a(w.w1[j + 4], x_qs[b1][j + 4], s1h);
+        }
+        const float t0 = fmaf(w.d0_lo, static_cast<float>(s0), w.d0_hi * static_cast<float>(s0h));
+        const float t1 = fmaf(w.d1_lo, static_cast<float>(s1), w.d1_hi * static_cast<float>(s1h));
+        return fmaf(x_d[b0], t0, x_d[b1] * t1);
+    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         (void)x_sum;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -2516,6 +2905,36 @@ __device__ __forceinline__ float dot_sb256_q8(const Sb256Lane<k_fmt>& w, int b0,
 template <ExpertFormat k_fmt>
 struct Sb256Raw4L;
 
+struct Sb256Raw4LIq {
+    const uint8_t* blk;
+};
+template <>
+struct Sb256Raw4L<ExpertFormat::iq2_xxs> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw4L<ExpertFormat::iq2_xs> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw4L<ExpertFormat::iq2_s> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw4L<ExpertFormat::iq3_xxs> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw4L<ExpertFormat::iq3_s> : Sb256Raw4LIq {};
+
+template <ExpertFormat k_fmt>
+__device__ __forceinline__ float dot_iq_sub32_q8(const uint8_t* blk, int ib, const int32_t* xq) {
+    int32_t w[8];
+    float d0, d1;
+    iq_decode_sub32_i8<k_fmt>(blk, ib, w, d0, d1);
+    int dp0 = __dp4a(w[0], xq[0], 0);
+    dp0 = __dp4a(w[1], xq[1], dp0);
+    dp0 = __dp4a(w[2], xq[2], dp0);
+    dp0 = __dp4a(w[3], xq[3], dp0);
+    int dp1 = __dp4a(w[4], xq[4], 0);
+    dp1 = __dp4a(w[5], xq[5], dp1);
+    dp1 = __dp4a(w[6], xq[6], dp1);
+    dp1 = __dp4a(w[7], xq[7], dp1);
+    return fmaf(d0, static_cast<float>(dp0), d1 * static_cast<float>(dp1));
+}
+
 template <>
 struct Sb256Raw4L<ExpertFormat::iq4_xs> {
     uint2 hdr;
@@ -2545,7 +2964,11 @@ template <ExpertFormat k_fmt, l2::Evict E>
 __device__ __forceinline__ Sb256Raw4L<k_fmt> load_sb256_raw_4l(const uint8_t* row_ptr, int sb,
                                                                int g, uint64_t pol) {
     Sb256Raw4L<k_fmt> raw{};
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)g;
+        (void)pol;
+        raw.blk = row_ptr + static_cast<std::size_t>(sb) * expert_row_bytes(k_fmt, 256);
+    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         const uint8_t* blk = row_ptr + static_cast<std::size_t>(sb) * sizeof(BlockIQ4_XS);
         if (g == 0) raw.hdr = l2::ld_stream_u2<E>(blk, pol);
 #pragma unroll
@@ -2588,7 +3011,14 @@ __device__ __forceinline__ float dot_sb256_4l_smem(
     const Sb256Raw4L<k_fmt>& raw, int sb, int g, int sb_base,
     const int32_t (&x_qs)[kBlocks][8], const float (&x_d)[kBlocks],
     const int16_t (&x_sum)[kNeedSum ? kBlocks : 1]) {
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)x_sum;
+        (void)sb_base;
+        const int b0 = sb * 8 + 2 * g;
+        const float t0 = dot_iq_sub32_q8<k_fmt>(raw.blk, 2 * g, x_qs[b0]);
+        const float t1 = dot_iq_sub32_q8<k_fmt>(raw.blk, 2 * g + 1, x_qs[b0 + 1]);
+        return fmaf(x_d[b0], t0, x_d[b0 + 1] * t1);
+    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         (void)x_sum;
         const uint32_t hx = __shfl_sync(0xFFFFFFFFu, raw.hdr.x, sb_base);
         const uint32_t hy = __shfl_sync(0xFFFFFFFFu, raw.hdr.y, sb_base);
@@ -3014,8 +3444,35 @@ struct Sb256Raw8L<ExpertFormat::q6_k> {
     uint32_t sc_d;
 };
 
+template <>
+struct Sb256Raw8L<ExpertFormat::iq2_xxs> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw8L<ExpertFormat::iq2_xs> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw8L<ExpertFormat::iq2_s> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw8L<ExpertFormat::iq3_xxs> : Sb256Raw4LIq {};
+template <>
+struct Sb256Raw8L<ExpertFormat::iq3_s> : Sb256Raw4LIq {};
+
 template <ExpertFormat k_fmt>
 struct Sb256Dec8L;
+
+struct Sb256Dec8LIq {
+    int32_t w[8];
+    float d0;
+    float d1;
+};
+template <>
+struct Sb256Dec8L<ExpertFormat::iq2_xxs> : Sb256Dec8LIq {};
+template <>
+struct Sb256Dec8L<ExpertFormat::iq2_xs> : Sb256Dec8LIq {};
+template <>
+struct Sb256Dec8L<ExpertFormat::iq2_s> : Sb256Dec8LIq {};
+template <>
+struct Sb256Dec8L<ExpertFormat::iq3_xxs> : Sb256Dec8LIq {};
+template <>
+struct Sb256Dec8L<ExpertFormat::iq3_s> : Sb256Dec8LIq {};
 
 template <>
 struct Sb256Dec8L<ExpertFormat::q4_k> {
@@ -3056,7 +3513,11 @@ template <ExpertFormat k_fmt, l2::Evict E>
 __device__ __forceinline__ Sb256Raw8L<k_fmt> load_sb256_raw_8l(const uint8_t* row_ptr, int sb,
                                                                int l8, uint64_t pol) {
     Sb256Raw8L<k_fmt> raw{};
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)l8;
+        (void)pol;
+        raw.blk = row_ptr + static_cast<std::size_t>(sb) * expert_row_bytes(k_fmt, 256);
+    } else if constexpr (k_fmt == ExpertFormat::q4_k) {
         // 18 x uint4 = 288B contiguous row: 16 lanes load [0..255] (2 cache lines), 2 lanes load [256..287] (1 sector).
         const int l16 = (sb << 3) | l8;
         raw.ql = l2::ld_stream_256b<E>(row_ptr + 16 * l16, pol);
@@ -3094,7 +3555,11 @@ template <ExpertFormat k_fmt>
 __device__ __forceinline__ Sb256Dec8L<k_fmt> decode_sb256_8l(const Sb256Raw8L<k_fmt>& raw, int l8,
                                                              int sb_base, uint32_t hmask) {
     Sb256Dec8L<k_fmt> dec{};
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)sb_base;
+        (void)hmask;
+        iq_decode_sub32_i8<k_fmt>(raw.blk, l8, dec.w, dec.d0, dec.d1);
+    } else if constexpr (k_fmt == ExpertFormat::q4_k) {
         const int hw_base = sb_base & ~15;
         const int sb = (sb_base >> 3) & 1;
         const int hdr_src = hw_base + (sb == 0 ? 0 : 9);
@@ -3195,7 +3660,19 @@ template <ExpertFormat k_fmt, int kBlocks, bool kNeedSum>
 __device__ __forceinline__ float dot_sb256_8l_smem(
     const Sb256Dec8L<k_fmt>& dec, int sb, int l8, const int32_t (&x_qs)[kBlocks][8],
     const float (&x_d)[kBlocks], const int16_t (&x_sum)[kNeedSum ? kBlocks : 1]) {
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        (void)x_sum;
+        const int b = sb * 8 + l8;
+        int dp0 = __dp4a(dec.w[0], x_qs[b][0], 0);
+        dp0 = __dp4a(dec.w[1], x_qs[b][1], dp0);
+        dp0 = __dp4a(dec.w[2], x_qs[b][2], dp0);
+        dp0 = __dp4a(dec.w[3], x_qs[b][3], dp0);
+        int dp1 = __dp4a(dec.w[4], x_qs[b][4], 0);
+        dp1 = __dp4a(dec.w[5], x_qs[b][5], dp1);
+        dp1 = __dp4a(dec.w[6], x_qs[b][6], dp1);
+        dp1 = __dp4a(dec.w[7], x_qs[b][7], dp1);
+        return x_d[b] * fmaf(dec.d0, static_cast<float>(dp0), dec.d1 * static_cast<float>(dp1));
+    } else if constexpr (k_fmt == ExpertFormat::q4_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int b0 = sb * 8 + 2 * g;
@@ -3269,7 +3746,21 @@ __device__ __forceinline__ float dot_sb256_8l_smem(
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ float dot_sb256_8l_global(const Sb256Dec8L<k_fmt>& dec, int sb, int l8,
                                                      const Q8Block* __restrict__ qrow) {
-    if constexpr (k_fmt == ExpertFormat::q4_k) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        const Q8Block* qb = qrow + sb * 8 + l8;
+        const uint4 xa = load_ro_u4(qb->qs + 0);
+        const uint4 xb = load_ro_u4(qb->qs + 4);
+        int dp0 = __dp4a(dec.w[0], static_cast<int32_t>(xa.x), 0);
+        dp0 = __dp4a(dec.w[1], static_cast<int32_t>(xa.y), dp0);
+        dp0 = __dp4a(dec.w[2], static_cast<int32_t>(xa.z), dp0);
+        dp0 = __dp4a(dec.w[3], static_cast<int32_t>(xa.w), dp0);
+        int dp1 = __dp4a(dec.w[4], static_cast<int32_t>(xb.x), 0);
+        dp1 = __dp4a(dec.w[5], static_cast<int32_t>(xb.y), dp1);
+        dp1 = __dp4a(dec.w[6], static_cast<int32_t>(xb.z), dp1);
+        dp1 = __dp4a(dec.w[7], static_cast<int32_t>(xb.w), dp1);
+        return load_ro_f32(&qb->d) *
+               fmaf(dec.d0, static_cast<float>(dp0), dec.d1 * static_cast<float>(dp1));
+    } else if constexpr (k_fmt == ExpertFormat::q4_k) {
         const int g = l8 >> 1;
         const int h = l8 & 1;
         const int b0 = sb * 8 + 2 * g;

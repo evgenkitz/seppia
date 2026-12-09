@@ -68,8 +68,8 @@ Plan plan(std::span<const std::size_t> expert_bytes, int experts, int min_slots,
     p.target_bytes = target;
     if (target == 0 || experts <= 1) return p;
 
-    const std::size_t total =
-        std::accumulate(expert_bytes.begin(), expert_bytes.end(), std::size_t{0});
+    std::size_t total = 0;
+    for (const std::size_t b : expert_bytes) total += b;
     if (total == 0) return p;
 
     const std::size_t required_offload = std::min(target, total);

@@ -282,13 +282,14 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
         parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
                                opts);
         std::shared_ptr<TokenConstraint> inner_constraint;
-        if (parsed.response_format.is_constrained()) {
+        if (!parsed.response_format.is_constrained() && parsed.tool_choice.is_constrained()) {
+            inner_constraint = grammar_.create_tool_constraint(parsed.tool_choice, parsed.tools,
+                                                               parsed.parallel_tool_calls,
+                                                               parsed.enable_thinking,
+                                                               parsed.prefill_ids);
+        } else {
             inner_constraint =
                 grammar_.create_constraint(parsed.response_format, parsed.prefill_ids);
-        } else if (parsed.tool_choice.is_constrained()) {
-            inner_constraint = grammar_.create_tool_constraint(
-                parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
-                parsed.enable_thinking, parsed.prefill_ids);
         }
         if (parsed.enable_thinking && parsed.thinking_budget_tokens.has_value() &&
             *parsed.thinking_budget_tokens < parsed.max_new_tokens) {

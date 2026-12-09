@@ -287,6 +287,8 @@ class ChatFormat {
         std::optional<int32_t> turn_open_token;
         std::optional<int32_t> tool_json_channel_token;
         bool is_inline_tags = false;
+        std::optional<int32_t> think_open;
+        std::vector<int32_t> think_exit_ids;
     };
 
     std::vector<int32_t> stop_ids() const;

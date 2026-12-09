@@ -707,13 +707,20 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
     spec.is_inline_tags = data_->is_inline_tags();
     spec.hard_stop_ids = data_->grammar_hard_stop_ids;
     if (data_->is_inline_tags()) {
-        if (data_->think_open_id >= 0) spec.think_open_token = data_->think_open_id;
-        if (data_->think_close_id >= 0) {
-            spec.trigger_token = data_->think_close_id;
-            spec.think_close_token = data_->think_close_id;
+        if (data_->think_open_id >= 0) {
+            spec.think_open_token = data_->think_open_id;
+            spec.think_open = data_->think_open_id;
+            if (data_->think_close_id >= 0) {
+                spec.trigger_token = data_->think_close_id;
+                spec.think_close_token = data_->think_close_id;
+                spec.think_exit_ids.push_back(data_->think_close_id);
+            }
+            if (data_->tool_open_id >= 0) {
+                spec.tool_open_token = data_->tool_open_id;
+                spec.think_exit_ids.push_back(data_->tool_open_id);
+            }
+            if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
         }
-        if (data_->tool_open_id >= 0) spec.tool_open_token = data_->tool_open_id;
-        if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
         return spec;
     }
     if (data_->turn_open_id >= 0) spec.turn_open_token = data_->turn_open_id;

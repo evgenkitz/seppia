@@ -306,7 +306,7 @@ void test_sampling_params_and_validation() {
                   {"thinking_budget_tokens", 8}};
         const auto res2 = cli.Post("/v1/chat/completions", r.dump(), "application/json");
         SEPPIA_TEST_CHECK(res2 != nullptr && res2->status == 200);
-        SEPPIA_TEST_CHECK(engine.calls().back().sampling.constraint == nullptr);
+        SEPPIA_TEST_CHECK(engine.calls().back().sampling.constraint != nullptr);
     }
 }
 
@@ -439,7 +439,9 @@ void test_tool_choice_and_parallel_tool_calls() {
         const auto res_none = cli.Post("/v1/chat/completions", r_none.dump(), "application/json");
         SEPPIA_TEST_CHECK(res_none != nullptr && res_none->status == 200);
         const auto call_none = qengine.calls().back();
-        SEPPIA_TEST_CHECK(call_none.sampling.constraint == nullptr);
+        SEPPIA_TEST_CHECK(call_none.sampling.constraint != nullptr);
+        const auto plain_ids = qfmt.tokenizer().encode("hello", true);
+        SEPPIA_TEST_CHECK(call_none.sampling.constraint->try_accept(plain_ids[0]));
 
         Json r_no_tools = {{"model", "qwen4-tc"}, {"messages", base.at("messages")}};
         const auto res_plain = cli.Post("/v1/chat/completions", r_no_tools.dump(), "application/json");
@@ -842,7 +844,10 @@ void test_stop_length_errors_and_response_format() {
         r["response_format"] = {{"type", "text"}};
         const auto res = ts.cli.Post("/v1/chat/completions", auth, r.dump(), "application/json");
         SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
-        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
+        const auto text_guard = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(text_guard != nullptr);
+        const auto plain_ids = fmt.tokenizer().encode("hello", true);
+        SEPPIA_TEST_CHECK(text_guard->try_accept(plain_ids[0]));
     }
     {
         Json r = base_rf;

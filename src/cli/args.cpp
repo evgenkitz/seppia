@@ -497,6 +497,10 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.alias("--kv-disk-dir", "--kv-disk");
     ap.option("--kv-disk-budget", "SIZE", "NVMe KV parking budget (default: 16gb with --kv-disk)",
               &f.kv_disk_budget);
+    ap.option("--logit-bias", "PATH",
+              "per-token bias table: float32[vocab] or id:value text; values <= -100 ban a token",
+              &f.logit_bias);
+    ap.alias("--logit-bias-file", "--logit-bias");
     ap.option("--device", "N", "CUDA device index (default: 0)", &f.device);
 
     ap.section("advanced engine options");
@@ -511,12 +515,15 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
     ap.advanced_option("--draft-tokens", "N",
-                       "maximum speculative draft tokens per round [1, 16] "
-                       "(clamped per drafter: <=7 for dspark/mtp/suffix, <=block_size-1 for dflash2)",
+                       "maximum speculative draft tokens per round [1, 16]",
                        &f.draft_tokens);
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.advanced_option("--lora", "PATH[:SCALE]",
+                       "llama.cpp GGUF LoRA adapter merged into the dense weights at load "
+                       "(repeatable, default scale 1.0)",
+                       &f.lora);
     ap.advanced_option("--layer-policy", "SPEC", "per-layer dense weight policy override", &f.layer_policy);
     ap.advanced_option("--quant-override-dir", "DIR", "directory with GPTQ INT4 safetensors overrides",
                        &f.quant_override_dir);
@@ -534,6 +541,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     Options opt = options_from_env();
 
     if (!f.model.empty()) opt.model_path = f.model;
+    if (ap.given("--logit-bias")) opt.logit_bias_path = f.logit_bias;
     if (ap.given("--profile")) {
         opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
     }
@@ -618,6 +626,22 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
+    for (const std::string& raw : f.lora) {
+        std::string path = raw;
+        float scale = 1.0f;
+        const std::size_t colon = raw.rfind(':');
+        if (colon != std::string::npos && colon > 1 && colon + 1 < raw.size()) {
+            const std::string tail = raw.substr(colon + 1);
+            char* end = nullptr;
+            const float v = std::strtof(tail.c_str(), &end);
+            if (end != nullptr && *end == '\0') {
+                path = raw.substr(0, colon);
+                scale = v;
+            }
+        }
+        if (path.empty()) parse::fail("--lora", raw, "expected PATH[:SCALE]");
+        opt.loras.emplace_back(path, scale);
+    }
     if (ap.given("--layer-policy")) {
         auto saved_dir = opt.weight_overrides.quant_override_dir;
         opt.weight_overrides = weights::parse_overrides(f.layer_policy);
