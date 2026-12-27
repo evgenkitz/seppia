@@ -55,19 +55,12 @@ __device__ __forceinline__ uint32_t i4_pair_to_bf16x2(uint32_t byte_pair) {
 }
 
 __device__ __forceinline__ void apply_neox_rope_pair(float x0, float x1, int pair, int64_t pos,
-                                                     float neg_2_log_theta_over_d,
+                                                     double neg_2_log2_theta_over_d,
                                                      __nv_bfloat16& out0, __nv_bfloat16& out1) {
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-    constexpr float k_inv_two_pi = 0.15915494309189533577f;
-    constexpr float k_two_pi_hi = 6.28318500518798828125f;
-    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
-    const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    const float angle = static_cast<float>(pos) * inv_freq;
-    const float turns = rintf(angle * k_inv_two_pi);
-    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
+    const double inv_freq = seppia::kernels::rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
     float s = 0.0f;
     float c = 0.0f;
-    __sincosf(rem, &s, &c);
+    seppia::kernels::sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
     out0 = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
     out1 = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
 }
@@ -900,7 +893,7 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
                            const __nv_bfloat16* __restrict__ k_norm_w,
                            __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
                            __nv_bfloat16* __restrict__ v, int q_heads, int kv_heads,
-                           float rms_norm_eps, float neg_2_log_theta_over_d,
+                           float rms_norm_eps, double neg_2_log2_theta_over_d,
                            const int64_t* __restrict__ prefix_len_dev, int64_t prefix_len_scalar) {
     const int token = static_cast<int>(blockIdx.x);
     const int h_idx = static_cast<int>(blockIdx.y);
@@ -946,8 +939,8 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 64])));
         const float nb0 = __bfloat162float(__float2bfloat16_rn(b0 * inv * __bfloat162float(nw[lane + 32])));
         const float nb1 = __bfloat162float(__float2bfloat16_rn(b1 * inv * __bfloat162float(nw[lane + 96])));
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
-        apply_neox_rope_pair(nb0, nb1, lane + 32, pos, neg_2_log_theta_over_d, dst[lane + 32],
+        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log2_theta_over_d, dst[lane], dst[lane + 64]);
+        apply_neox_rope_pair(nb0, nb1, lane + 32, pos, neg_2_log2_theta_over_d, dst[lane + 32],
                              dst[lane + 96]);
     } else {
         const float a0 = __bfloat162float(src[lane]);
@@ -956,7 +949,7 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         const float inv = rsqrtf(ss * (1.0f / 64.0f) + rms_norm_eps);
         const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane])));
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 32])));
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
+        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log2_theta_over_d, dst[lane], dst[lane + 32]);
     }
 }
 
@@ -966,7 +959,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
                                 const __nv_bfloat16* __restrict__ k_norm_w,
                                 __nv_bfloat16* __restrict__ k_ring,
                                 __nv_bfloat16* __restrict__ v_ring, int kv_heads,
-                                float rms_norm_eps, float neg_2_log_theta_over_d,
+                                float rms_norm_eps, double neg_2_log2_theta_over_d,
                                 const int64_t* __restrict__ start_pos_dev,
                                 int64_t start_pos_scalar, int ring_slots) {
     const int token = static_cast<int>(blockIdx.x);
@@ -1007,8 +1000,8 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 64])));
         const float nb0 = __bfloat162float(__float2bfloat16_rn(b0 * inv * __bfloat162float(k_norm_w[lane + 32])));
         const float nb1 = __bfloat162float(__float2bfloat16_rn(b1 * inv * __bfloat162float(k_norm_w[lane + 96])));
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
-        apply_neox_rope_pair(nb0, nb1, lane + 32, pos, neg_2_log_theta_over_d, dst[lane + 32],
+        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log2_theta_over_d, dst[lane], dst[lane + 64]);
+        apply_neox_rope_pair(nb0, nb1, lane + 32, pos, neg_2_log2_theta_over_d, dst[lane + 32],
                              dst[lane + 96]);
     } else {
         const float a0 = __bfloat162float(src[lane]);
@@ -1017,7 +1010,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const float inv = rsqrtf(ss * (1.0f / 64.0f) + rms_norm_eps);
         const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane])));
         const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 32])));
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
+        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log2_theta_over_d, dst[lane], dst[lane + 32]);
     }
 }
 
@@ -2264,18 +2257,17 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                  "dflash2::fused_qkv_norm_rope: null pointer");
     SEPPIA_CHECK(q_heads > 0 && kv_heads > 0 && rope_theta > 1.0f,
                  "dflash2::fused_qkv_norm_rope: invalid shape");
-    const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                           static_cast<double>(head_dim));
+    const double neg_2_log2_theta_over_d =
+        -2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(head_dim);
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(q_heads + 2 * kv_heads));
     if (head_dim == 128) {
         fused_qkv_norm_rope_kernel<128><<<grid, 32, 0, stream>>>(
             qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads, rms_norm_eps,
-            neg_2_log_theta_over_d, prefix_len_dev, prefix_len);
+            neg_2_log2_theta_over_d, prefix_len_dev, prefix_len);
     } else if (head_dim == 64) {
         fused_qkv_norm_rope_kernel<64><<<grid, 32, 0, stream>>>(
             qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads, rms_norm_eps,
-            neg_2_log_theta_over_d, prefix_len_dev, prefix_len);
+            neg_2_log2_theta_over_d, prefix_len_dev, prefix_len);
     } else {
         throw std::invalid_argument("dflash2::fused_qkv_norm_rope: unsupported head_dim");
     }
@@ -2292,17 +2284,16 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                  "dflash2::fused_kv_norm_rope_store: null pointer");
     SEPPIA_CHECK(kv_heads > 0 && ring_slots > 0 && rope_theta > 1.0f,
                  "dflash2::fused_kv_norm_rope_store: invalid shape");
-    const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                           static_cast<double>(head_dim));
+    const double neg_2_log2_theta_over_d =
+        -2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(head_dim);
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(2 * kv_heads));
     if (head_dim == 128) {
         fused_kv_norm_rope_store_kernel<128><<<grid, 32, 0, stream>>>(
-            kv, k_norm_w, k_ring, v_ring, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
+            kv, k_norm_w, k_ring, v_ring, kv_heads, rms_norm_eps, neg_2_log2_theta_over_d,
             start_pos_dev, start_pos, ring_slots);
     } else if (head_dim == 64) {
         fused_kv_norm_rope_store_kernel<64><<<grid, 32, 0, stream>>>(
-            kv, k_norm_w, k_ring, v_ring, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
+            kv, k_norm_w, k_ring, v_ring, kv_heads, rms_norm_eps, neg_2_log2_theta_over_d,
             start_pos_dev, start_pos, ring_slots);
     } else {
         throw std::invalid_argument("dflash2::fused_kv_norm_rope_store: unsupported head_dim");
