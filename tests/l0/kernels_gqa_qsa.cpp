@@ -682,6 +682,11 @@ void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int t
     attn::gqa_prefill(pre, gpu.stream.get());
     gpu.sync();
 
+    DeviceArray<uint16_t> d_out_rerun(static_cast<std::size_t>(tokens) * k_hq * k_d);
+    pre.out = d_out_rerun.get();
+    attn::gqa_prefill(pre, gpu.stream.get());
+    gpu.sync();
+
     std::vector<float> k_ref = k_all;
     std::vector<float> v_ref = v_all;
     quantize_fp8_ref(fmt, k_ref, v_ref);
@@ -690,6 +695,12 @@ void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int t
         cpu_gqa_ref(q_pre, k_ref, v_ref, with_gate ? &gate_pre : nullptr, k_d, k_hq * k_d, tokens,
                     pos0, k_hq, k_hkv, k_d, &sparse_keys);
     const auto got_pre = bf16_download(d_out_pre);
+    const auto got_rerun = bf16_download(d_out_rerun);
+    const bool rerun_exact = (got_rerun == got_pre);
+    std::printf("  gqa_sparse_rerun_%s ctx=%d pos0=%d T=%d budget=%d: bit_exact=%d\n",
+                std::string(kv::name_of(fmt)).c_str(), total_ctx, pos0, tokens, budget,
+                rerun_exact ? 1 : 0);
+    SEPPIA_TEST_CHECK(rerun_exact);
     const double rel = rel_l2(got_pre, ref_pre);
     const double cos = cosine(got_pre, ref_pre);
     check_gqa_accuracy(fmt, rel, cos);
@@ -1463,6 +1474,9 @@ int main(int argc, char** argv) {
         {kv::Format::fp8, 333, 0, 256, true, 303},
         {kv::Format::seal2, 333, 0, 256, true, 304},
         {kv::Format::seal3, 405, 368, 256, true, 305},
+        // kv_len > k_gqa_prefill_unpack_max_kv (16384): exercises the sealed sparse-unpack path
+        // (collect/remap/unpack) where the slot-numbering race would show up as bit drift.
+        {kv::Format::seal42, 17003, 16968, 2048, true, 318},
     };
     for (const auto& c : k_sparse_prefill_cases) {
         test_qsa_tc_and_sparse_prefill(gpu, c.fmt, c.ctx, c.pos0, c.budget, c.gate, c.seed);
