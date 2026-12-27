@@ -291,10 +291,15 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
             inner_constraint =
                 grammar_.create_constraint(parsed.response_format, parsed.prefill_ids);
         }
-        if (parsed.enable_thinking && parsed.thinking_budget_tokens.has_value() &&
-            *parsed.thinking_budget_tokens < parsed.max_new_tokens) {
+        constexpr int kThinkingResponseReserve = 512;
+        int thinking_budget = parsed.thinking_budget_tokens.value_or(parsed.max_new_tokens);
+        if (!parsed.thinking_budget_tokens.has_value() && parsed.enable_thinking &&
+            parsed.max_new_tokens > kThinkingResponseReserve) {
+            thinking_budget = parsed.max_new_tokens - kThinkingResponseReserve;
+        }
+        if (parsed.enable_thinking && thinking_budget > 0 && thinking_budget < parsed.max_new_tokens) {
             parsed.sampling.constraint = grammar_.wrap_thinking_budget(
-                *parsed.thinking_budget_tokens, parsed.prefill_ids, std::move(inner_constraint));
+                thinking_budget, parsed.prefill_ids, std::move(inner_constraint));
         } else {
             parsed.sampling.constraint = std::move(inner_constraint);
         }
