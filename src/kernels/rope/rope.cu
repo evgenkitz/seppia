@@ -20,8 +20,8 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
                       int total_heads, int head_dim, int half_dim, int q_row_stride,
                       int k_row_stride, std::int64_t pos_offset,
                       const std::int64_t* __restrict__ positions, int pos_stride,
-                      float neg_2_log_theta_over_d, float inv_scale, float yarn_low,
-                      float yarn_inv_span, float attn_scale) {
+                      double neg_2_log2_theta_over_d, double inv_scale, double yarn_low,
+                      double yarn_inv_span, float attn_scale) {
     const int token = static_cast<int>(blockIdx.x);
     const int idx = static_cast<int>(blockIdx.y) * k_block_threads + static_cast<int>(threadIdx.x);
     const int total_pairs = total_heads * half_dim;
@@ -34,17 +34,17 @@ neox_rope_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__
         positions ? ((pos_stride != 0 ? positions[token] : (positions[0] + token)) + pos_offset)
                   : (pos_offset + token);
 
-    const float base_inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    float inv_freq = base_inv_freq * inv_scale;
-    if (yarn_inv_span > 0.0f) {
-        const float ramp =
-            1.0f - fminf(fmaxf((static_cast<float>(pair) - yarn_low) * yarn_inv_span, 0.0f), 1.0f);
-        inv_freq = base_inv_freq * fmaf(ramp, 1.0f - inv_scale, inv_scale);
+    const double base_inv_freq = rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
+    double inv_freq = base_inv_freq * inv_scale;
+    if (yarn_inv_span > 0.0) {
+        const double ramp =
+            1.0 - fmin(fmax((static_cast<double>(pair) - yarn_low) * yarn_inv_span, 0.0), 1.0);
+        inv_freq = base_inv_freq * fma(ramp, 1.0 - inv_scale, inv_scale);
     }
 
     float s = 0.0f;
     float c = 0.0f;
-    sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
+    sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
 
     const float ce = c * attn_scale;
     const float se = s * attn_scale;
@@ -80,12 +80,12 @@ void apply_neox(const Args& args, cudaStream_t stream) {
     const int k_stride = args.k_row_stride > 0 ? args.k_row_stride : active_kv_heads * head_dim;
 
     const double log_theta = std::log(static_cast<double>(args.params.theta));
-    const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * log_theta / static_cast<double>(rotary_dim));
-    const float inv_scale = 1.0f / args.params.scale;
+    const double neg_2_log2_theta_over_d =
+        -2.0 * std::log2(static_cast<double>(args.params.theta)) / static_cast<double>(rotary_dim);
+    const double inv_scale = 1.0 / static_cast<double>(args.params.scale);
 
-    float yarn_low = 0.0f;
-    float yarn_inv_span = 0.0f;
+    double yarn_low = 0.0;
+    double yarn_inv_span = 0.0;
     if (args.params.orig_max_pos > 0 && args.params.scale > 1.0f) {
         constexpr double k_two_pi = 6.283185307179586476925286766559;
         auto corr_dim = [&](double n_rot) {
@@ -99,8 +99,8 @@ void apply_neox(const Args& args, cudaStream_t stream) {
             std::min(static_cast<double>(half_dim - 1),
                      std::ceil(corr_dim(static_cast<double>(args.params.yarn_beta_slow))));
         const double span = (hi > lo) ? (hi - lo) : 1e-3;
-        yarn_low = static_cast<float>(lo);
-        yarn_inv_span = static_cast<float>(1.0 / span);
+        yarn_low = lo;
+        yarn_inv_span = 1.0 / span;
     }
 
     const unsigned blocks_y = static_cast<unsigned>(
@@ -109,7 +109,7 @@ void apply_neox(const Args& args, cudaStream_t stream) {
     const dim3 grid(static_cast<unsigned>(args.tokens), blocks_y);
     neox_rope_bf16_kernel<<<grid, k_block_threads, 0, stream>>>(
         args.q, args.k, args.q_heads, total_heads, head_dim, half_dim, q_stride, k_stride,
-        args.pos_offset, args.positions, args.pos_stride, neg_2_log_theta_over_d, inv_scale,
+        args.pos_offset, args.positions, args.pos_stride, neg_2_log2_theta_over_d, inv_scale,
         yarn_low, yarn_inv_span, args.params.yarn_attn_scale);
     CUDA_CHECK(cudaGetLastError());
 }

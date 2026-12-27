@@ -158,6 +158,44 @@ __device__ __forceinline__ void sincos_cody_waite(float angle, float& s, float& 
     __sincosf(rem, &s, &c);
 }
 
+// Inline FP64 2^(pair * b) via degree-10 Horner + exponent shift avoids libm exp(double) spills
+// while holding < 3e-13 rel error (~1e-7 rad at 1M context).
+__device__ __forceinline__ double rope_base_inv_freq_f64(int pair,
+                                                         double neg_2_log2_theta_over_d) {
+    constexpr double k_ln2 = 0.693147180559945309417232121458176568;
+    const double x = static_cast<double>(pair) * neg_2_log2_theta_over_d;
+    const double rk = rint(x);
+    const int k = static_cast<int>(rk);
+    if (k < -1020) return 0.0;
+    const int k_clamped = (k > 1020) ? 1020 : k;
+    const double u = (x - rk) * k_ln2;
+    double p = 1.0 / 3628800.0;
+    p = fma(p, u, 1.0 / 362880.0);
+    p = fma(p, u, 1.0 / 40320.0);
+    p = fma(p, u, 1.0 / 5040.0);
+    p = fma(p, u, 1.0 / 720.0);
+    p = fma(p, u, 1.0 / 120.0);
+    p = fma(p, u, 1.0 / 24.0);
+    p = fma(p, u, 1.0 / 6.0);
+    p = fma(p, u, 0.5);
+    p = fma(p, u, 1.0);
+    p = fma(p, u, 1.0);
+    const long long bits = static_cast<long long>(
+        static_cast<uint64_t>(__double_as_longlong(p)) +
+        (static_cast<uint64_t>(static_cast<std::int64_t>(k_clamped)) << 52));
+    return __longlong_as_double(bits);
+}
+
+// FP64 Cody-Waite 2*pi reduction before hardware __sincosf avoids libm stack spills at 512K-1M+.
+__device__ __forceinline__ void sincos_cody_waite_f64(double angle, float& s, float& c) {
+    constexpr double k_inv_two_pi = 0.159154943091895335768883763372514362;
+    constexpr double k_two_pi_hi = 6.283185307179586231995926937088370323;
+    constexpr double k_two_pi_lo = 2.449293598294706414186259899374837453e-16;
+    const double turns = rint(angle * k_inv_two_pi);
+    const double rem = fma(-turns, k_two_pi_lo, fma(-turns, k_two_pi_hi, angle));
+    __sincosf(static_cast<float>(rem), &s, &c);
+}
+
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }

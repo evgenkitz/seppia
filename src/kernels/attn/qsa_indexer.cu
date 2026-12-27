@@ -52,7 +52,7 @@ static_assert(static_cast<std::size_t>(k_topk_multi_max_m) * sizeof(uint32_t) <=
 
 __device__ __forceinline__ void qsa_append_one_block(
     const uint16_t* __restrict__ k_raw, const float* __restrict__ k_norm_weight, float norm_eps,
-    int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio, int64_t p0, int64_t b,
+    int rotary_dim, double neg_2_log2_theta_over_d, int compress_ratio, int64_t p0, int64_t b,
     const float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8, float* s_vec_w,
     int lane) {
     float mu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -96,10 +96,10 @@ __device__ __forceinline__ void qsa_append_one_block(
         const int half_rot = rotary_dim >> 1;
         const float block_pos = static_cast<float>(b * compress_ratio);
         for (int pair = lane; pair < half_rot; pair += 32) {
-            const float inv_freq = __expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
+            const double inv_freq = rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
             float s = 0.0f;
             float c = 0.0f;
-            sincos_cody_waite(block_pos * inv_freq, s, c);
+            sincos_cody_waite_f64(static_cast<double>(block_pos) * inv_freq, s, c);
             const float x0 = s_vec_w[pair];
             const float x1 = s_vec_w[pair + half_rot];
             s_vec_w[pair] = fmaf(x0, c, -x1 * s);
@@ -139,7 +139,7 @@ template <bool SaveTail>
 __global__ void __launch_bounds__(k_append_nt)
 qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
                          const float* __restrict__ k_norm_weight, float norm_eps, int rotary_dim,
-                         float neg_2_log_theta_over_d, int compress_ratio, int tokens,
+                         double neg_2_log2_theta_over_d, int compress_ratio, int tokens,
                          int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                          float* __restrict__ k_raw_tail, uint8_t* __restrict__ k_pool_fp8) {
     __shared__ float s_vec[k_append_nw][k_qsa_head_dim];
@@ -151,7 +151,7 @@ qsa_append_blocks_kernel(const uint16_t* __restrict__ k_raw,
     const int64_t b_end = (p0 + tokens) / compress_ratio;
     const int64_t b = b_start + static_cast<int64_t>(blockIdx.x) * k_append_nw + warp;
     if (b < b_end) {
-        qsa_append_one_block(k_raw, k_norm_weight, norm_eps, rotary_dim, neg_2_log_theta_over_d,
+        qsa_append_one_block(k_raw, k_norm_weight, norm_eps, rotary_dim, neg_2_log2_theta_over_d,
                              compress_ratio, p0, b, k_raw_tail, k_pool_fp8, s_vec[warp], lane);
     }
     if constexpr (SaveTail) {
@@ -176,7 +176,7 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
                                  void* __restrict__ k_dst_raw, void* __restrict__ v_dst_raw,
                                  const uint16_t* __restrict__ k_idx_raw,
                                  const float* __restrict__ k_norm_weight, float norm_eps,
-                                 int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio,
+                                 int rotary_dim, double neg_2_log2_theta_over_d, int compress_ratio,
                                  int tokens, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
                                  float* __restrict__ k_raw_tail,
                                  uint8_t* __restrict__ k_pool_fp8) {
@@ -224,7 +224,7 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
     const int64_t b = b_start + warp;
     if (b < b_end) {
         qsa_append_one_block(k_idx_raw, k_norm_weight, norm_eps, rotary_dim,
-                             neg_2_log_theta_over_d, compress_ratio, p0, b, k_raw_tail, k_pool_fp8,
+                             neg_2_log2_theta_over_d, compress_ratio, p0, b, k_raw_tail, k_pool_fp8,
                              s_vec[warp], lane);
     }
     __syncthreads();
@@ -1237,11 +1237,11 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
                  "qsa_index_append: null pointer");
 
     auto s = static_cast<cudaStream_t>(stream);
-    const float neg_2_log_theta_over_d =
+    const double neg_2_log2_theta_over_d =
         args.rotary_dim > 0
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(args.rope_theta)) /
-                                 static_cast<double>(args.rotary_dim))
-            : 0.0f;
+            ? (-2.0 * std::log2(static_cast<double>(args.rope_theta)) /
+               static_cast<double>(args.rotary_dim))
+            : 0.0;
 
     const int64_t max_new_blocks =
         args.pos_dev != nullptr
@@ -1250,7 +1250,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
     if (max_new_blocks > 0 && max_new_blocks <= k_append_nw) {
         qsa_append_blocks_kernel<true><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.norm_eps,
-            args.rotary_dim, neg_2_log_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
+            args.rotary_dim, neg_2_log2_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
             args.pos_dev, args.k_raw_tail, args.k_pool_fp8);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -1260,7 +1260,7 @@ void qsa_index_append(const QsaIndexAppend& args, Stream stream) {
             static_cast<unsigned>((max_new_blocks + k_append_nw - 1) / k_append_nw);
         qsa_append_blocks_kernel<false><<<grid, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(args.k_raw), args.k_norm_weight, args.norm_eps,
-            args.rotary_dim, neg_2_log_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
+            args.rotary_dim, neg_2_log2_theta_over_d, args.compress_ratio, args.tokens, args.pos0,
             args.pos_dev, args.k_raw_tail, args.k_pool_fp8);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1296,24 +1296,24 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
         return;
     }
     auto s = static_cast<cudaStream_t>(stream);
-    const float neg_2_log_theta_over_d =
+    const double neg_2_log2_theta_over_d =
         append.rotary_dim > 0
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(append.rope_theta)) /
-                                 static_cast<double>(append.rotary_dim))
-            : 0.0f;
+            ? (-2.0 * std::log2(static_cast<double>(append.rope_theta)) /
+               static_cast<double>(append.rotary_dim))
+            : 0.0;
     if (pack.format == kv::Format::fp8) {
         gqa_pack_and_index_append_kernel<true><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
             pack.shape.kv_heads, pack.k_cache, pack.v_cache,
             static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
-            append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
+            append.rotary_dim, neg_2_log2_theta_over_d, append.compress_ratio, append.tokens,
             append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8);
     } else {
         gqa_pack_and_index_append_kernel<false><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
             pack.shape.kv_heads, pack.k_cache, pack.v_cache,
             static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
-            append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
+            append.rotary_dim, neg_2_log2_theta_over_d, append.compress_ratio, append.tokens,
             append.pos0, append.pos_dev, append.k_raw_tail, append.k_pool_fp8);
     }
     CUDA_CHECK(cudaGetLastError());

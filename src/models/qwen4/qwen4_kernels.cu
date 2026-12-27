@@ -910,24 +910,17 @@ __device__ __forceinline__ void store_bf16x4_f32(__nv_bfloat16* p, float4 v) {
 }
 
 __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
-                                                       float neg_2_log_theta_over_d, float& s,
+                                                       double neg_2_log2_theta_over_d, float& s,
                                                        float& c) {
-    // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
-    constexpr float k_inv_two_pi = 0.15915494309189533577f;
-    constexpr float k_two_pi_hi = 6.28318500518798828125f;
-    constexpr float k_two_pi_lo = 3.019915982909033e-7f;
-    const float inv_freq = expf(static_cast<float>(pair) * neg_2_log_theta_over_d);
-    const float angle = static_cast<float>(pos) * inv_freq;
-    const float turns = rintf(angle * k_inv_two_pi);
-    const float rem = fmaf(-turns, k_two_pi_lo, fmaf(-turns, k_two_pi_hi, angle));
-    __sincosf(rem, &s, &c);
+    const double inv_freq = seppia::kernels::rope_base_inv_freq_f64(pair, neg_2_log2_theta_over_d);
+    seppia::kernels::sincos_cody_waite_f64(static_cast<double>(pos) * inv_freq, s, c);
 }
 
 template <int k_n_threads>
 __device__ __forceinline__ void rmsnorm_neox_rope_head(
     const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
     __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
-    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    double neg_2_log2_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
     const int tid = static_cast<int>(threadIdx.x);
     const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
     const float inv_rms =
@@ -948,7 +941,7 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
     if (tid < half_dim) {
         float s = 0.0f;
         float c = 0.0f;
-        rope_sincos_cody_waite(tid, pos, neg_2_log_theta_over_d, s, c);
+        rope_sincos_cody_waite(tid, pos, neg_2_log2_theta_over_d, s, c);
         const float x0 = s_rot[tid];
         const float x1 = s_rot[tid + half_dim];
         dst[tid] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
@@ -966,7 +959,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                          __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
                          __nv_bfloat16* __restrict__ v_out, int q_heads, int kv_heads,
                          int total_slots, int head_dim, int rotary_dim, float eps,
-                         float neg_2_log_theta_over_d, int64_t pos0,
+                         double neg_2_log2_theta_over_d, int64_t pos0,
                          const int64_t* __restrict__ pos_dev, bool apply_rope) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
@@ -1006,7 +999,7 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
 
     const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
-                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
+                                      neg_2_log2_theta_over_d, pos, apply_rope, smem, s_rot);
 }
 
 constexpr int k_idx_threads = 128;
@@ -1016,7 +1009,7 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                          const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
                          __nv_bfloat16* __restrict__ k_out, int idx_q_heads, int idx_kv_heads,
                          int q_slots, int total_slots, int head_dim, int rotary_dim, float eps,
-                         float neg_2_log_theta_over_d, int64_t pos0,
+                         double neg_2_log2_theta_over_d, int64_t pos0,
                          const int64_t* __restrict__ pos_dev) {
     __shared__ float smem[k_idx_threads >> 5];
     __shared__ float s_rot[k_idx_threads];
@@ -1044,7 +1037,7 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
 
     const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
-                                          neg_2_log_theta_over_d, pos, true, smem, s_rot);
+                                          neg_2_log2_theta_over_d, pos, true, smem, s_rot);
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -1428,7 +1421,7 @@ void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regio
 __global__ void __launch_bounds__(k_threads)
 imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
                         const int32_t* __restrict__ mrope_thw, int q_heads, int total_heads,
-                        int head_dim, int half_dim, float neg_2_log_theta_over_d) {
+                        int head_dim, int half_dim, double neg_2_log2_theta_over_d) {
     const int token = static_cast<int>(blockIdx.x);
     const int idx = static_cast<int>(blockIdx.y) * k_threads + static_cast<int>(threadIdx.x);
     if (idx >= total_heads * half_dim) return;
@@ -1439,7 +1432,7 @@ imrope_neox_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict
 
     float s = 0.0f;
     float c = 0.0f;
-    rope_sincos_cody_waite(pair, pos, neg_2_log_theta_over_d, s, c);
+    rope_sincos_cody_waite(pair, pos, neg_2_log2_theta_over_d, s, c);
 
     __nv_bfloat16* vec =
         (head < q_heads)
@@ -1463,13 +1456,13 @@ void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* m
     const int active_kv = k != nullptr ? kv_heads : 0;
     const int half_dim = rotary_dim / 2;
     const int total_heads = q_heads + active_kv;
-    const float neg_2_log_theta_over_d = static_cast<float>(
-        -2.0 * std::log(static_cast<double>(rope_theta)) / static_cast<double>(rotary_dim));
+    const double neg_2_log2_theta_over_d =
+        -2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(rotary_dim);
     const unsigned blocks_y = static_cast<unsigned>(
         math::ceil_div(static_cast<std::size_t>(total_heads) * half_dim, std::size_t{k_threads}));
     const dim3 grid(static_cast<unsigned>(tokens), blocks_y);
     imrope_neox_bf16_kernel<<<grid, k_threads, 0, stream>>>(
-        q, k, mrope_thw, q_heads, total_heads, head_dim, half_dim, neg_2_log_theta_over_d);
+        q, k, mrope_thw, q_heads, total_heads, head_dim, half_dim, neg_2_log2_theta_over_d);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1569,16 +1562,15 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                  "qwen4::qsa_qkv_prep_bf16: invalid rope_theta");
     const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
     const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
-    const float neg_2_log_theta_over_d =
+    const double neg_2_log2_theta_over_d =
         (apply_rope && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+            ? (-2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(rotary_dim))
+            : 0.0;
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_qkv_prep_bf16_kernel<<<grid, k_threads, 0, stream>>>(
         qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
         k_out, v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps,
-        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope);
+        neg_2_log2_theta_over_d, pos0, pos_dev, apply_rope);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1600,15 +1592,14 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                  "qwen4::qsa_idx_prep_bf16: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_idx_prep_bf16: invalid rope_theta");
-    const float neg_2_log_theta_over_d =
+    const double neg_2_log2_theta_over_d =
         (prepare_q && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+            ? (-2.0 * std::log2(static_cast<double>(rope_theta)) / static_cast<double>(rotary_dim))
+            : 0.0;
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_idx_prep_bf16_kernel<<<grid, k_idx_threads, 0, stream>>>(
         qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
-        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+        total_slots, head_dim, rotary_dim, eps, neg_2_log2_theta_over_d, pos0, pos_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
